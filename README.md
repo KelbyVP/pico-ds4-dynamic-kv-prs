@@ -25,7 +25,9 @@ Every branch below is based cleanly on `base-3448989`, builds and passes its tes
 | 8 | `pr8-loopguard-agent-tuning` | `frontend/src/guard.rs` | Tunes `dsfront` `LoopGuard` thresholds for long structured tool calls and agent code diffs without false-positive mid-stream cuts. | `cargo test --release` (53/53 pass) + live coding/tool-call regression suite |
 | 9 | `pr9-switched-4spark-fabric-wiring` | `fleet/switched-4spark.conf`, `docs/switched-fabric.md`, `engine/comm/check_fabric.sh` | Adds 4-Spark switched RoCEv2 wiring support alongside switchless `homelab.conf`: single 200G QSFP56 cable per Spark into a 400G QSFP-DD switch via 2x200G breakout DACs exposing both ConnectX-7 PCIe Gen5 x4 domains (`rocep1s0f1` + `roceP2p1s0f1`), `NEXT_DEV==PREV_DEV` / `NEXT_IP==PREV_IP` fleet template, `DSGB10_RING_DIRECT=2` guidance, CRS804-4DDQ-hRM + Netplan setup, and an automated 4-rank pre-flight RoCE fabric health + `ring_test` gate. | `bash -n check_fabric.sh`, live 4-Spark switched fabric pass + `--ring-log` gate tests |
 
-## Verified Live Throughput & Quality Summary (4x DGX Spark)
+## Verified Live Throughput & Quality Summary (Heavy Long-Context Multi-Agent Workload)
+
+> **Note on workload shape:** Upstream Wave 12 reaches `1,500+ tok/s` on synthetic short-context decode benchmarks. The table below measures **end-to-end wall-clock throughput on live 64-seat multi-agent coding, review, and research sessions** averaging 40K–144K+ token contexts with continuous multi-turn prefills and tool loops. Compare before vs. after on this same long-context workload (**+58–60% wall-clock decode lift**, **+40–46% cold prefill lift**, **+49% completed requests/min**, **-18% tool-call latency**).
 
 | Configuration | Active Seats | Decode (tok/s) | Cold Prefill (tok/s) | Effective Prefill (tok/s) | Quality Gate | Swap |
 |---|---:|---:|---:|---:|---|---:|

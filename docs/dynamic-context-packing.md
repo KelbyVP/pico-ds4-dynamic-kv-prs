@@ -60,7 +60,7 @@ All changes are split into independent, reviewable PR branches based on `3448989
 
 ## 4. Benchmark Methodology and Results (Speed + Quality)
 
-Every experiment ran against live multi-agent coding, review, and research traffic on the 4x DGX Spark cluster while simultaneously executing a standardized speed + quality probe (`12` greedy math/determinism prompts, `12` multi-tool JSON schema prompts = `24` tool calls, and `13` coding/reasoning accuracy checks).
+> **Workload context (not comparable to synthetic short-prompt decode benchmarks):** Upstream Wave 12 reaches `1,500+ tok/s` on synthetic short-context decode benchmarks. Every row below measures **end-to-end wall-clock throughput on live 64-seat production multi-agent coding, review, and research sessions** (averaging 40K–144K+ tokens of context per active session, continuous multi-turn warm/cold prefills, tool-calling loops, and live quality probes: `12` greedy math prompts, `12` multi-tool JSON schema prompts = `24` tool calls, and `13` coding/reasoning checks). Compare rows **within this table** to measure the before/after lift of these PRs on heavy long-context agent traffic.
 
 ### Speed & Concurrency Progression (4x DGX Spark, DeepSeek-V4.1-Flash)
 
