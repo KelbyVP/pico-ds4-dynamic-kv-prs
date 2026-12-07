@@ -11,7 +11,7 @@ Built on commit [`3448989`](https://github.com/bonellisystems/DeepSeek-V4.1-Flas
 
 ## Atomic PR Branches
 
-Every branch below is based cleanly on `base-3448989`, builds and passes its tests standalone, and contains zero deployment-specific paths or hostnames. `integrated-all-prs` combines all 9 PRs into a single tested tree.
+Every branch below is based cleanly on `base-3448989`, builds and passes its tests standalone, and contains zero deployment-specific paths or hostnames. `integrated-all-prs` combines all 10 PRs into a single tested tree.
 
 | # | Branch | Scope | Problem Solved | Standalone Verification |
 |---|---|---|---|---|
@@ -24,6 +24,7 @@ Every branch below is based cleanly on `base-3448989`, builds and passes its tes
 | 7 | `pr7-dsfront-loopback-noauth-and-yield-zero` | `frontend/src/main.rs`, `engine/server/service.sh` | Enforces loopback-only listen addresses in `dsfront` and `service.sh` when `--api-key-file` is omitted (requiring explicit `--allow-no-auth` for non-loopback, rejecting `--listen` overrides in `DSGB10_FRONT_ARGS` when `KEY` is empty), fixes base-10 parsing of `DSGB10_YIELD_IDLE_S=0`, and preserves bash 4.3 compatibility. | `cargo test --release` (53/53 pass) + `bash -n service.sh` |
 | 8 | `pr8-loopguard-agent-tuning` | `frontend/src/guard.rs` | Tunes `dsfront` `LoopGuard` thresholds for long structured tool calls and agent code diffs without false-positive mid-stream cuts. | `cargo test --release` (53/53 pass) + live coding/tool-call regression suite |
 | 9 | `pr9-switched-4spark-fabric-wiring` | `fleet/switched-4spark.conf`, `docs/switched-fabric.md`, `engine/comm/check_fabric.sh` | Adds 4-Spark switched RoCEv2 wiring support alongside switchless `homelab.conf`: single 200G QSFP56 cable per Spark into a 400G QSFP-DD switch via 2x200G breakout DACs exposing both ConnectX-7 PCIe Gen5 x4 domains (`rocep1s0f1` + `roceP2p1s0f1`), `NEXT_DEV==PREV_DEV` / `NEXT_IP==PREV_IP` fleet template, `DSGB10_RING_DIRECT=2` guidance, CRS804-4DDQ-hRM + Netplan setup, and an automated 4-rank pre-flight RoCE fabric health + `ring_test` gate. | `bash -n check_fabric.sh`, live 4-Spark switched fabric pass + `--ring-log` gate tests |
+| 10 | `pr10-wide-compressor-emit-and-paused-coalesce` | `engine/attn/compressor.cu`, `engine/attn/tests/slot_tests.cu`, `engine/model/model.cu`, `engine/server/serve.cpp` | Replaces the per-16-row `compressor_emit` loop in wide decode steps with a single full-`R` launch using a race-free `carry_slots_kernel` (only the last 16 rows of each contiguous session run write `pos & 15`, safe even for 64-row single-session copy steps), and allows a bounded 4 ms warm-arrival coalesce probe when decode flights are paused. | `slot_tests` (3,145 checks, 0 differ — including 64-row single-session and 20-row multi-session wide `compressor_emit`) + `spec_batch_test` + `wave12_invariants_test` |
 
 ## Verified Live Throughput & Quality Summary (Heavy Long-Context Multi-Agent Workload)
 
@@ -34,7 +35,8 @@ Every branch below is based cleanly on `base-3448989`, builds and passes its tes
 | Baseline (`lossless`, `slots=64`, `kv_units=112`, `top_p=0.95`) | ~40–44 | ~430 steady | 10.87K | ~31K steady | `24/24` tools, `12/12` math, `0` DSML | 0 MiB |
 | Exp 1A (Wave 12 `max-speed`, `slots=112`, `kv_units=144`) | ~40–57 (peak 66) | 561–608 steady (886 peak) | 15.44K (+42%) | 134K steady | `24/24` tools, `12/12` math, `0` CJK, `0` DSML | 0 MiB |
 | Exp 1C (`kv_units=200` admission, 64 live seats) | 62–64 | 620.6 wall-clock (671 avg / 822 peak in-batch) | 15.44K | 40.1K live | `24/24` tools, `12/12` math, `0` DSML | 0–31 MiB |
-| **Exp 2 (Integrated PR1–PR8 + `DSGB10_BATCH_MIN_MS=2500` + 1M warm `batch_prefill_packed` + `FUSE_STRIPS=2` + calibrated `WIDE_COST`)** | **61–64** | **680.6–689.6 wall-clock (+58% to +60%; 786.4 avg / 886.0 peak in-batch, 60.4 req/min)** | **15.17K avg / 15.88K peak (+40% to +46%)** | **32.3K–32.8K (`69` packed warm prefills, 4–11 reqs/call up to 3.5K tok/s)** | **`13/13` accuracy, `24/24` tools (`10.9s` avg), `12/12` math, `0` DSML, `0` CJK** | **0–42 MiB** |
+| Exp 2 (Integrated PR1–PR8 + `DSGB10_BATCH_MIN_MS=2500` + 1M warm `batch_prefill_packed` + `FUSE_STRIPS=2` + calibrated `WIDE_COST`) | 61–64 | 680.6–689.6 wall-clock (+58% to +60%; 786.4 avg / 886.0 peak in-batch, 60.4 req/min) | 15.17K avg / 15.88K peak (+40% to +46%) | 32.3K–32.8K (`69` packed warm prefills, 4–11 reqs/call up to 3.5K tok/s) | `13/13` accuracy, `24/24` tools (`10.9s` avg), `12/12` math, `0` DSML, `0` CJK | 0–42 MiB |
+| **Exp 3B (PR1–PR10: full-`R` `compressor_emit` + 4ms paused coalesce + `PF_DENSE_FP4=15`)** | **63–64** | **654.4–667.2 wall-clock (+52–55%; 794.5 avg / 885.1 peak in-batch across 87 batches, 72.7 req/min)** | **15.36K avg / 15.90K peak (+41% to +46%)** | **48.0K probe-mix (+55%) / 32.7K live (`71` packed warm prefills)** | **`24/24` tools, `12/12` math, `12/13` (`1` length-capped), `0` DSML, +0.6 GiB VRAM freed** | **0–50 MiB** |
 
 All runs keep `DSGB10_WIDE_FP4=0` and disable every lossy shortcut (`RELAX_P`, `MOE_PRUNE`).
 
