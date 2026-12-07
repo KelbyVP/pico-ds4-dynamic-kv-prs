@@ -1,0 +1,78 @@
+# Dynamic Context Packing and High-Concurrency Throughput for `pico-ds4` on 4x DGX Spark
+
+## 1. Problem Statement
+
+On a four-node NVIDIA DGX Spark cluster (128 GiB unified memory per node, RoCE ring, ~89 GiB per rank for DeepSeek-V4.1-Flash weights and runtime buffers), roughly 28–32 GiB per node remains for KV cache and session snapshots.
+
+With static fixed-size KV slots (`--slots` + `--big-slots`):
+- Sizing every slot for 512K–1M context limits concurrency to 8–16 active seats, leaving most of the wide-step compute budget (`DSGB10_WIDE=640`) idle during agent workloads where most requests live in 32K–128K tokens.
+- Sizing every slot for 64K–128K context increases concurrency but rejects legitimate 256K–1M long-context tasks.
+
+## 2. Two-Layer Architecture
+
+We solve this across two clean boundaries:
+
+```text
+  Ticket / Agent Request
+          |
+          v
+  +----------------------------------------------------------+
+  | Scheduler (Door / Admission Layer)                       |
+  | - Estimates working-set ContextTokens (32K .. 1M)        |
+  | - Converts ContextTokens to power-of-2 64K KV units      |
+  |   (1, 2, 4, 8, or 16 units)                              |
+  | - Packs concurrent seats within card cap and kv_units    |
+  +----------------------------------------------------------+
+          |  OpenAI-compatible /v1/chat/completions
+          v
+  +----------------------------------------------------------+
+  | pico-ds4 Engine (--slots 112 --kv-units 144)             |
+  | - Single contiguous KV pool of N 64K-token units         |
+  | - Binary buddy allocator (engine/server/buddy.h)         |
+  |   assigns aligned power-of-2 spans [base, base + span)   |
+  | - Dynamic bind_slot / release / eviction / coalescing    |
+  | - Large-span head-of-wait guard prevents starvation      |
+  | - 1M-context batched warm prefill + min batch quantum    |
+  +----------------------------------------------------------+
+```
+
+### Memory Budget on 4x DGX Spark (`--slots 112 --kv-units 144 --keep-gib 12`)
+
+- **Aggregate live KV capacity:** 144 units x 64K tokens = **9.216M tokens** across up to **112 concurrent slots**.
+- **Measured headroom under heavy load:** ~7.5 GiB free VRAM on rank 0, ~7 GiB `MemAvailable` on every Spark, **0 MiB swap**.
+- **Typical mixed agent packing:** 60–90 concurrent 64K–128K coding/research turns alongside multiple 256K–512K long-context sessions, with zero manual slot partitioning.
+
+## 3. Atomic Upstream PR Stack
+
+All changes are split into independent, reviewable PR branches based on `3448989` (Wave 12 `spark-max`):
+
+| PR | Branch | Summary | Verification |
+|---|---|---|---|
+| **PR 1** | `pr1-engram-wide-pad-fix` | Fix multi-rank Engram row-count divergence on wide steps (`engram_pad_rows` matching `spec_body_rows(R)` unless golden/dump flags are set) and replicate the last active token into pad rows in `launch_batch` / `launch_spec_batch` instead of token 0. | `wave12_invariants_test` (all `R=1..640`, exact vs padded), `spec_batch_test` (39.9M checks, 0 failed) |
+| **PR 2** | `pr2-dynamic-buddy-kv-pool` | Add `--kv-units` binary buddy allocator (`engine/server/buddy.h`), per-slot span binding (`bind_slot` + `ops::reset_unit_state` clearing `g_rep_init` and all 4 `dsml_state` lanes), strict CLI/bounds validation, `span > nunits` rejection with `kContext`, large-span head-of-`wait_` anti-starvation guard, and deferred `buddy_.free_slot` after GPU `state()` returns. | `buddy_test` (48,000-step brute-force feasibility oracle across 12 pool sizes, unaligned-hole and oversized-span tests; CTest registered) |
+| **PR 3** | `pr3-fix-batch-start-inplace-fork-crash` | Fix live `serve.cpp:try_batch_start` crash when an existing live session and one or more forks of it enter the same batch (`kStDrop` destroying the end snapshot before `kStRestoreEnd` -> `die("state: session N has no end snapshot")`), plus `trial_freed` victim guard and `trial_buddy` rollback on `ls < 0`. | Verified under concurrent identical-prefix stress (`bench_speed_quality.py`, 0 crashes) |
+| **PR 4** | `pr4-warm-batch-prefill-and-min-quantum` | Extend `prefill_batch` / `attention_p_batch` from 16K to 1M context via chunked `attn::index_fused` + `L==20` `p.pool` + `reindex(L)` scan, lower warm batch prefill floor to 64 tokens, and add opt-in `DSGB10_BATCH_MIN_MS` (default `0.0`) to prevent short warm arrivals from breaking decode batches after 3–5 steps. | Multi-rank live warm-prefill + decode throughput benchmark, 0 DSML leaks |
+| **PR 5** | `pr5-early-prefix-snapshots` | Add early 1K and 2K prefix snapshots (`kSnapPos`) so short shared system prompts (agent tool schemas, repo headers) reuse KV prefixes without recomputing from token 0. | Live prefix-reuse telemetry (`reused 1024 (snapshot)` / `2048`) |
+| **PR 6** | `pr6-dsfront-prometheus-metrics` | Add Prometheus `/metrics` (`Cache-Control: no-store`) to `dsfront` using `axum::http::Extensions` (never 500s without `ConnectInfo`), count `WaitingGuard` only after auth and validation, use non-undercounting atomic active-guard transitions, count phase-2 wrap tokens, and cancel in-flight engine streams promptly on client disconnect (`tokio::select!` on `tx.closed()`). | `cargo test --release` (56/56 pass, including plain `axum::serve` auth + rejected-request accounting tests) |
+| **PR 7** | `pr7-dsfront-loopback-noauth-and-yield-zero` | Enforce loopback-only listen addresses in `dsfront` and `service.sh` when `--api-key-file` is omitted (requiring explicit `--allow-no-auth` for non-loopback and rejecting `--listen` overrides in `DSGB10_FRONT_ARGS` when `KEY` is empty), fix base-10 `DSGB10_YIELD_IDLE_S=0` parsing, and preserve bash 4.3 array safety. | `cargo test --release` (53/53 pass) + `bash -n service.sh` + CLI exit-2 check |
+| **PR 8** | `pr8-loopguard-agent-tuning` | Tune `dsfront` `LoopGuard` (`frontend/src/guard.rs`) thresholds for long structured tool-call outputs and agent diffs without false-positive stream cuts. | `cargo test --release` (53/53 pass) + live coding/tool-call regression suite |
+
+## 4. Benchmark Methodology and Results (Speed + Quality)
+
+Every experiment ran against live multi-agent coding, review, and research traffic on the 4x DGX Spark cluster while simultaneously executing a standardized speed + quality probe (`12` greedy math/determinism prompts, `12` multi-tool JSON schema prompts = `24` tool calls, and `13` coding/reasoning accuracy checks).
+
+### Speed & Concurrency Progression (4x DGX Spark, DeepSeek-V4.1-Flash)
+
+| Configuration | Active Seats | Wall-Clock Decode (tok/s) | In-Batch Decode (avg / peak) | Cold Prefill (tok/s) | Effective Prefill (tok/s) | Swap |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline (`lossless`, `slots=64`, `kv_units=112`, `top_p=0.95`) | ~40–44 | ~430 steady (278.6 post-restart) | — | 10.87K | ~31K steady (14.4K post-restart) | 0 MiB |
+| Exp 1A (`max-speed`, `--slots 112 --kv-units 144`) | ~40–57 (peak 66) | 561–608 steady (456.9 post-restart) | — / 885.8 peak | 15.44K (+42%) | 134K steady (26.9K post-restart) | 0 MiB |
+| Exp 1B (Door `cap=96, kv_units=128, top_p=1.0`) | 48 | 531.3 (probe mix, 40.5 req/min) | 575–661 | 15.44K (+42%) | 33.2K live / 19.8K probe mix | 0 MiB |
+| Exp 1C (Door `kv_units=200` dynamic multiplexing, 64 seats) | 62–64 | 620.6 (+44.3%, 46.5 req/min) | 671 / 822 | 15.44K (+42%) | 40.1K live / 26.0K probe mix | 0–31 MiB |
+| **Exp 2 (PR1–PR8 + `DSGB10_BATCH_MIN_MS=2500` + 1M warm `batch_prefill_packed` + `FUSE_STRIPS=2` + calibrated `WIDE_COST`)** | **61–64** | **680.6 probe mix / 689.6 pure live (+58.3% to +60.4%, 60.4 req/min)** | **786.4 / 886.0** (`avg_steps=14.47`) | **15.17K avg / 15.88K peak** (`n=58`, +40% to +46%) | **32.3K–32.8K** (`69` packed warm prefills, 4–11 reqs/call up to `3,532 tok/s`) | **0–42 MiB** (`4.1–6.2 GiB` avail) |
+
+### Quality Gates (Verified on Final Exp 2 Build)
+
+- **Tool calling:** **24/24** valid JSON tool calls (`10.9s` avg, down 18% from `13.26s` in Exp 1C), **0 truncated**, **0 DSML token leaks**.
+- **Accuracy & reasoning:** **13/13** accuracy suite pass (100%), **12/12** math checks pass, **0 CJK bleed** (`gumbel_t1_p1_zero_cjk_5x`), non-empty thinking reserve, strict JSON schema compliance.
+- **No lossy shortcuts:** `DSGB10_WIDE_FP4=0`, no `RELAX_P`, no `MOE_PRUNE`.
