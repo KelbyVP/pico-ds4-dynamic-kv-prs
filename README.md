@@ -4,13 +4,14 @@ Independent, standalone-tested PR branches and architectural write-up for runnin
 
 Built on commit [`3448989`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark/commit/3448989b4fb78aaf6139077846be719c1f7491a7) of `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` (Wave 12 `spark-max`), forked from Patrick Moorhead's `Picom-code/pico-dgx-ds4` (`dsgb10`) and Andy Shu's `blaesus/dsgx10`.
 
-## Architecture Write-Up
+## Architecture & Switched Fabric Write-Ups
 
-See [`docs/dynamic-context-packing.md`](docs/dynamic-context-packing.md) for the two-layer scheduler + dynamic buddy KV pool architecture, memory budget, quality gates, and live throughput progression.
+- [`docs/dynamic-context-packing.md`](docs/dynamic-context-packing.md) — Two-layer scheduler + dynamic buddy KV pool architecture, memory budget, quality gates, and live throughput progression.
+- [`ds41f-4xgx10-switchless/docs/switched-fabric.md`](ds41f-4xgx10-switchless/docs/switched-fabric.md) — Single-cable-per-Spark 4x DGX Spark switched RoCEv2 wiring (400G QSFP-DD switch + 2x200G breakout DACs), `fleet/switched-4spark.conf`, `DSGB10_RING_DIRECT=2`, switch/Netplan checklist, and pre-flight fabric check.
 
 ## Atomic PR Branches
 
-Every branch below is based cleanly on `base-3448989`, builds and passes its tests standalone, and contains zero deployment-specific paths or hostnames. `integrated-all-prs` combines all 8 PRs into a single tested tree.
+Every branch below is based cleanly on `base-3448989`, builds and passes its tests standalone, and contains zero deployment-specific paths or hostnames. `integrated-all-prs` combines all 9 PRs into a single tested tree.
 
 | # | Branch | Scope | Problem Solved | Standalone Verification |
 |---|---|---|---|---|
@@ -22,6 +23,7 @@ Every branch below is based cleanly on `base-3448989`, builds and passes its tes
 | 6 | `pr6-dsfront-prometheus-metrics` | `frontend/src/server.rs`, `frontend/src/main.rs` | Adds Prometheus `/metrics` with `Cache-Control: no-store`, uses `axum::http::Extensions` (never 500s without `ConnectInfo`), counts `WaitingGuard` only after auth and validation, uses non-undercounting atomic active-guard transitions, counts phase-2 wrap tokens, and cancels in-flight engine streams promptly on client disconnect (`tokio::select!` on `tx.closed()`). | `cargo test --release` (56/56 pass) |
 | 7 | `pr7-dsfront-loopback-noauth-and-yield-zero` | `frontend/src/main.rs`, `engine/server/service.sh` | Enforces loopback-only listen addresses in `dsfront` and `service.sh` when `--api-key-file` is omitted (requiring explicit `--allow-no-auth` for non-loopback, rejecting `--listen` overrides in `DSGB10_FRONT_ARGS` when `KEY` is empty), fixes base-10 parsing of `DSGB10_YIELD_IDLE_S=0`, and preserves bash 4.3 compatibility. | `cargo test --release` (53/53 pass) + `bash -n service.sh` |
 | 8 | `pr8-loopguard-agent-tuning` | `frontend/src/guard.rs` | Tunes `dsfront` `LoopGuard` thresholds for long structured tool calls and agent code diffs without false-positive mid-stream cuts. | `cargo test --release` (53/53 pass) + live coding/tool-call regression suite |
+| 9 | `pr9-switched-4spark-fabric-wiring` | `fleet/switched-4spark.conf`, `docs/switched-fabric.md`, `engine/comm/check_fabric.sh` | Adds 4-Spark switched RoCEv2 wiring support alongside switchless `homelab.conf`: single 200G QSFP56 cable per Spark into a 400G QSFP-DD switch via 2x200G breakout DACs exposing both ConnectX-7 PCIe Gen5 x4 domains (`rocep1s0f1` + `roceP2p1s0f1`), `NEXT_DEV==PREV_DEV` / `NEXT_IP==PREV_IP` fleet template, `DSGB10_RING_DIRECT=2` guidance, CRS804-4DDQ-hRM + Netplan setup, and an automated 4-rank pre-flight RoCE fabric health + `ring_test` gate. | `bash -n check_fabric.sh`, live 4-Spark switched fabric pass + `--ring-log` gate tests |
 
 ## Verified Live Throughput & Quality Summary (4x DGX Spark)
 
